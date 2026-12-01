@@ -4,8 +4,11 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/boxd-sh/tar2ext4/ext4/internal/format"
 
 	"archive/tar"
 	"os"
@@ -278,5 +281,90 @@ func Test_InodesPerGroupFollowBytesPerInode(t *testing.T) {
 		if sb.InodesPerGroup != tc.want {
 			t.Errorf("%d inodes per group, want %d", sb.InodesPerGroup, tc.want)
 		}
+	}
+}
+
+type pattern struct{ at int64 }
+
+func (p *pattern) Read(b []byte) (int, error) {
+	for i := range b {
+		b[i] = byte((p.at + int64(i)) % 251)
+	}
+	p.at += int64(len(b))
+	return len(b), nil
+}
+
+func Test_SparseSuperBackupsAreKeptClearOfFiles(t *testing.T) {
+	fsck, err := exec.LookPath("e2fsck")
+	if err != nil {
+		t.Skip("e2fsck is not installed")
+	}
+	debugfs, err := exec.LookPath("debugfs")
+	if err != nil {
+		t.Skip("debugfs is not installed")
+	}
+
+	const size = 400 << 20
+	layer, tw := io.Pipe()
+	go func() {
+		w := tar.NewWriter(tw)
+		_ = w.WriteHeader(&tar.Header{Name: "small.txt", Mode: 0644, Size: 5, ModTime: time.Now()})
+		_, _ = w.Write([]byte("small"))
+		_ = w.WriteHeader(&tar.Header{Name: "large", Mode: 0644, Size: size, ModTime: time.Now()})
+		_, _ = io.CopyN(w, &pattern{}, size)
+		tw.CloseWithError(w.Close())
+	}()
+
+	path := filepath.Join(t.TempDir(), "image.ext4")
+	image, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Close()
+	if err := ConvertTarToExt4(layer, image, MaximumDiskSize(-1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := image.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := ReadExt4SuperBlockReadSeeker(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sb.FeatureRoCompat&format.RoCompatSparseSuper == 0 || sb.FeatureCompat&format.CompatSparseSuper2 != 0 {
+		t.Errorf("features compat %#x, ro compat %#x: want sparse_super and not sparse_super2", sb.FeatureCompat, sb.FeatureRoCompat)
+	}
+
+	out, _ := exec.Command(fsck, "-f", "-n", path).CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasSuffix(line, "? no") && !strings.HasPrefix(line, "Padding at end of inode bitmap") {
+			t.Errorf("e2fsck: %s\n%s", line, out)
+		}
+	}
+
+	for _, backup := range []string{"32768", "98304"} {
+		out, _ := exec.Command(fsck, "-f", "-n", "-b", backup, "-B", "4096", path).CombinedOutput()
+		if !strings.Contains(string(out), "Pass 5") {
+			t.Errorf("e2fsck cannot use the backup superblock at %s:\n%s", backup, out)
+		}
+	}
+
+	cmd := exec.Command(debugfs, "-R", "cat /large", path)
+	contents, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	got := sha256.New()
+	n, _ := io.Copy(got, contents)
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.New()
+	_, _ = io.CopyN(want, &pattern{}, size)
+	if n != size || string(got.Sum(nil)) != string(want.Sum(nil)) {
+		t.Errorf("read back %d bytes that differ from the %d written", n, size)
 	}
 }

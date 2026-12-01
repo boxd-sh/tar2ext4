@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	mathbits "math/bits"
 	"path"
 	"sort"
 	"strings"
@@ -27,12 +29,19 @@ type Writer struct {
 	curInode             *inode
 	pos                  int64
 	dataWritten, dataMax int64
+	dataStart            int64
 	err                  error
 	initialized          bool
 	supportInlineData    bool
 	maxDiskSize          int64
 	bytesPerInode        int64
 	gdBlocks             uint32
+	reserved             []blockRange
+}
+
+// A blockRange is the blocks from start up to but not including end.
+type blockRange struct {
+	start, end uint32
 }
 
 // Mode flags for Linux files.
@@ -343,6 +352,7 @@ func (w *Writer) writeXattrs(inode *inode, state *xattrState) error {
 		binary.LittleEndian.PutUint32(b[8:], 1)                       // Blocks
 		putXattrs(state.block, b[32:], 32)
 
+		w.skipReserved()
 		orig := w.block()
 		if inode.XattrBlock == 0 {
 			inode.XattrBlock = orig
@@ -361,7 +371,106 @@ func (w *Writer) writeXattrs(inode *inode, state *xattrState) error {
 	return nil
 }
 
+// hasSuper reports whether block group g holds the superblock or a backup of it
+// and of the group descriptors, as sparse_super places them: groups 0 and 1
+// and the powers of 3, 5 and 7.
+func hasSuper(g uint32) bool {
+	if g <= 1 {
+		return true
+	}
+	for _, base := range []uint32{3, 5, 7} {
+		n := g
+		for n%base == 0 {
+			n /= base
+		}
+		if n == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// skipReserved moves a block-aligned position that is inside the place of a
+// backup superblock to the first block after that place.
+func (w *Writer) skipReserved() {
+	if w.pos%BlockSize != 0 {
+		return
+	}
+	b := w.block()
+	for _, r := range w.reserved {
+		if b >= r.start && b < r.end {
+			w.seekBlock(r.end)
+			return
+		}
+	}
+}
+
+// room returns how many bytes can be written from the position on before the
+// place of the next backup superblock.
+func (w *Writer) room() int64 {
+	for _, r := range w.reserved {
+		if at := int64(r.start) * BlockSize; at > w.pos {
+			return at - w.pos
+		}
+	}
+	return math.MaxInt64
+}
+
+// place returns where n blocks fit from cursor on without crossing the place
+// of a backup superblock, and adds the blocks it passes over to holes.
+func (w *Writer) place(cursor, n uint32, holes []blockRange) (uint32, []blockRange) {
+	for _, r := range w.reserved {
+		if cursor < r.end && cursor+n > r.start {
+			if cursor < r.start {
+				holes = append(holes, blockRange{cursor, r.start})
+			}
+			cursor = r.end
+		}
+	}
+	return cursor, holes
+}
+
+// write writes b from the position on, passing over the places of backup
+// superblocks.
 func (w *Writer) write(b []byte) (int, error) {
+	written := 0
+	for len(b) > 0 {
+		w.skipReserved()
+		chunk := int64(len(b))
+		if room := w.room(); room < chunk {
+			chunk = room
+		}
+		n, err := w.writeRaw(b[:chunk])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		b = b[chunk:]
+	}
+	return written, nil
+}
+
+// zero writes n zero bytes from the position on, passing over the places of
+// backup superblocks.
+func (w *Writer) zero(n int64) (int64, error) {
+	var written int64
+	for n > 0 {
+		w.skipReserved()
+		chunk := n
+		if room := w.room(); room < chunk {
+			chunk = room
+		}
+		m, err := w.zeroRaw(chunk)
+		written += m
+		if err != nil {
+			return written, err
+		}
+		n -= chunk
+	}
+	return written, nil
+}
+
+func (w *Writer) writeRaw(b []byte) (int, error) {
 	if w.err != nil {
 		return 0, w.err
 	}
@@ -375,7 +484,7 @@ func (w *Writer) write(b []byte) (int, error) {
 	return n, err
 }
 
-func (w *Writer) zero(n int64) (int64, error) {
+func (w *Writer) zeroRaw(n int64) (int64, error) {
 	if w.err != nil {
 		return 0, w.err
 	}
@@ -740,6 +849,7 @@ func (w *Writer) startInode(name string, inode *inode, size int64) {
 	w.curInode = inode
 	w.dataWritten = 0
 	w.dataMax = size
+	w.dataStart = w.pos
 }
 
 func (w *Writer) block() uint32 {
@@ -765,58 +875,85 @@ func (w *Writer) nextBlock() {
 	}
 }
 
-func fillExtents(hdr *format.ExtentHeader, extents []format.ExtentLeafNode, startBlock, offset, inodeSize uint32) {
-	*hdr = format.ExtentHeader{
-		Magic:   format.ExtentHeaderMagic,
-		Entries: uint16(len(extents)),
-		Max:     uint16(cap(extents)),
-		Depth:   0,
-	}
-	for i := range extents {
-		block := offset + uint32(i)*maxBlocksPerExtent
-		length := inodeSize - block
-		if length > maxBlocksPerExtent {
-			length = maxBlocksPerExtent
+// dataRuns returns the blocks from start up to end that are not the place of a
+// backup superblock.
+func (w *Writer) dataRuns(start, end uint32) []blockRange {
+	var runs []blockRange
+	for _, r := range w.reserved {
+		if r.end <= start {
+			continue
 		}
-		start := startBlock + block
-		extents[i] = format.ExtentLeafNode{
-			Block:    block,
-			Length:   uint16(length),
-			StartLow: start,
+		if r.start >= end {
+			break
+		}
+		if r.start > start {
+			runs = append(runs, blockRange{start, r.start})
+		}
+		start = r.end
+	}
+	if start < end {
+		runs = append(runs, blockRange{start, end})
+	}
+	return runs
+}
+
+func leafExtents(runs []blockRange) []format.ExtentLeafNode {
+	var extents []format.ExtentLeafNode
+	var logical uint32
+	for _, run := range runs {
+		for start := run.start; start < run.end; {
+			length := run.end - start
+			if length > maxBlocksPerExtent {
+				length = maxBlocksPerExtent
+			}
+			extents = append(extents, format.ExtentLeafNode{
+				Block:    logical,
+				Length:   uint16(length),
+				StartLow: start,
+			})
+			logical += length
+			start += length
 		}
 	}
+	return extents
 }
 
 func (w *Writer) writeExtents(inode *inode) error {
-	start := w.pos - w.dataWritten
+	start := w.dataStart
 	if start%BlockSize != 0 {
 		panic("unaligned")
 	}
 	w.nextBlock()
 
-	startBlock := uint32(start / BlockSize)
-	blocks := w.block() - startBlock
-	usedBlocks := blocks
+	runs := w.dataRuns(uint32(start/BlockSize), w.block())
+	var usedBlocks uint32
+	for _, run := range runs {
+		usedBlocks += run.end - run.start
+	}
+	extents := leafExtents(runs)
 
 	const extentNodeSize = 12
 	const extentsPerBlock = BlockSize/extentNodeSize - 1
 
-	extents := (blocks + maxBlocksPerExtent - 1) / maxBlocksPerExtent
 	var b bytes.Buffer
-	if extents == 0 {
+	if len(extents) == 0 {
 		// Nothing to do.
-	} else if extents <= 4 {
+	} else if len(extents) <= 4 {
 		var root struct {
 			hdr     format.ExtentHeader
 			extents [4]format.ExtentLeafNode
 		}
-		fillExtents(&root.hdr, root.extents[:extents], startBlock, 0, blocks)
+		root.hdr = format.ExtentHeader{
+			Magic:   format.ExtentHeaderMagic,
+			Entries: uint16(len(extents)),
+			Max:     4,
+			Depth:   0,
+		}
+		copy(root.extents[:], extents)
 		_ = binary.Write(&b, binary.LittleEndian, root)
-	} else if extents <= 4*extentsPerBlock {
-		const extentsPerBlock = BlockSize/extentNodeSize - 1
-		extentBlocks := extents/extentsPerBlock + 1
-		usedBlocks += extentBlocks
-		var b2 bytes.Buffer
+	} else if len(extents) <= 4*extentsPerBlock {
+		extentBlocks := (len(extents) + extentsPerBlock - 1) / extentsPerBlock
+		usedBlocks += uint32(extentBlocks)
 
 		var root struct {
 			hdr   format.ExtentHeader
@@ -828,14 +965,12 @@ func (w *Writer) writeExtents(inode *inode) error {
 			Max:     4,
 			Depth:   1,
 		}
-		for i := uint32(0); i < extentBlocks; i++ {
+		for i := 0; i < extentBlocks; i++ {
+			inBlock := extents[i*extentsPerBlock : min((i+1)*extentsPerBlock, len(extents))]
+			w.skipReserved()
 			root.nodes[i] = format.ExtentIndexNode{
-				Block:   i * extentsPerBlock * maxBlocksPerExtent,
+				Block:   inBlock[0].Block,
 				LeafLow: w.block(),
-			}
-			extentsInBlock := extents - i*extentBlocks
-			if extentsInBlock > extentsPerBlock {
-				extentsInBlock = extentsPerBlock
 			}
 
 			var node struct {
@@ -843,11 +978,16 @@ func (w *Writer) writeExtents(inode *inode) error {
 				extents [extentsPerBlock]format.ExtentLeafNode
 				_       [BlockSize - (extentsPerBlock+1)*extentNodeSize]byte
 			}
-
-			offset := i * extentsPerBlock * maxBlocksPerExtent
-			fillExtents(&node.hdr, node.extents[:extentsInBlock], startBlock+offset, offset, blocks)
+			node.hdr = format.ExtentHeader{
+				Magic:   format.ExtentHeaderMagic,
+				Entries: uint16(len(inBlock)),
+				Max:     extentsPerBlock,
+				Depth:   0,
+			}
+			copy(node.extents[:], inBlock)
+			var b2 bytes.Buffer
 			_ = binary.Write(&b2, binary.LittleEndian, node)
-			if _, err := w.write(b2.Next(BlockSize)); err != nil {
+			if _, err := w.write(b2.Bytes()); err != nil {
 				return err
 			}
 		}
@@ -1046,9 +1186,14 @@ func (w *Writer) writeDirectoryRecursive(dir, parent *inode) error {
 	return nil
 }
 
-func (w *Writer) writeInodeTable(tableSize uint32) error {
+// writeInodeTable writes the inode table of each group at the block tables
+// gives for it.
+func (w *Writer) writeInodeTable(tables []uint32, inodesPerGroup uint32) error {
 	var b bytes.Buffer
-	for _, inode := range w.inodes {
+	for i, inode := range w.inodes {
+		if uint32(i)%inodesPerGroup == 0 {
+			w.seekBlock(tables[uint32(i)/inodesPerGroup])
+		}
 		if inode != nil {
 			binode := format.Inode{
 				Mode:          inode.Mode,
@@ -1100,9 +1245,19 @@ func (w *Writer) writeInodeTable(tableSize uint32) error {
 			return err
 		}
 	}
-	rest := tableSize - uint32(len(w.inodes)*inodeSize)
-	if _, err := w.zero(int64(rest)); err != nil {
-		return err
+	count := uint32(len(w.inodes))
+	for g := range tables {
+		first := uint32(g) * inodesPerGroup
+		if first+inodesPerGroup <= count {
+			continue
+		}
+		if first >= count {
+			w.seekBlock(tables[g])
+		}
+		rest := first + inodesPerGroup - max(first, count)
+		if _, err := w.zero(int64(rest * inodeSize)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1188,6 +1343,12 @@ func (w *Writer) init() error {
 	maxBlocks := (w.maxDiskSize-1)/BlockSize + 1
 	maxGroups := (maxBlocks-1)/blocksPerGroup + 1
 	w.gdBlocks = uint32((maxGroups-1)/groupsPerDescriptorBlock + 1)
+	for g := uint32(1); int64(g) < maxGroups; g++ {
+		if hasSuper(g) {
+			start := g * blocksPerGroup
+			w.reserved = append(w.reserved, blockRange{start, start + 1 + w.gdBlocks})
+		}
+	}
 
 	// Skip past the superblock and block descriptor table.
 	w.seekBlock(1 + w.gdBlocks)
@@ -1239,22 +1400,35 @@ func (w *Writer) Close() error {
 		return err
 	}
 
-	// Write the inode table
+	// Place the inode table and the bitmaps of each group so that none of
+	// them crosses the place of a backup superblock, with as many groups as
+	// it takes to hold them.
 	inodeTableOffset := w.block()
 	groups, inodesPerGroup := bestGroupCount(inodeTableOffset, uint32(len(w.inodes)), w.minInodesPerGroup())
-	err := w.writeInodeTable(groups * inodesPerGroup * inodeSize)
-	if err != nil {
-		return err
+	inodeTableSizePerGroup := inodesPerGroup * inodeSize / BlockSize
+	var tables, bitmaps []uint32
+	var holes []blockRange
+	var validDataSize uint32
+	for {
+		tables, bitmaps, holes = make([]uint32, groups), make([]uint32, groups), nil
+		cursor := inodeTableOffset
+		for g := range tables {
+			tables[g], holes = w.place(cursor, inodeTableSizePerGroup, holes)
+			cursor = tables[g] + inodeTableSizePerGroup
+		}
+		for g := range bitmaps {
+			bitmaps[g], holes = w.place(cursor, 2, holes)
+			cursor = bitmaps[g] + 2
+		}
+		validDataSize = cursor
+		if validDataSize <= groups*blocksPerGroup {
+			break
+		}
+		groups++
 	}
 
-	// Write the bitmaps.
-	bitmapOffset := w.block()
-	bitmapSize := groups * 2
-	validDataSize := bitmapOffset + bitmapSize
-	diskSize := validDataSize
-	minSize := (groups-1)*blocksPerGroup + 1
-	if diskSize < minSize {
-		diskSize = minSize
+	if err := w.writeInodeTable(tables, inodesPerGroup); err != nil {
+		return err
 	}
 
 	usedGdBlocks := (groups-1)/groupsPerDescriptorBlock + 1
@@ -1262,41 +1436,52 @@ func (w *Writer) Close() error {
 		return exceededMaxSizeError{w.maxDiskSize}
 	}
 
+	// The last group holds its backup superblock and group descriptors whole.
+	diskSize := validDataSize
+	last := groups - 1
+	minSize := last*blocksPerGroup + 1
+	if hasSuper(last) {
+		minSize = last*blocksPerGroup + 1 + usedGdBlocks + 1
+	}
+	if diskSize < minSize {
+		diskSize = minSize
+	}
+
+	// Write the bitmaps.
 	gds := make([]format.GroupDescriptor, w.gdBlocks*groupsPerDescriptorBlock)
-	inodeTableSizePerGroup := inodesPerGroup * inodeSize / BlockSize
 	var totalUsedBlocks, totalUsedInodes uint32
 	for g := uint32(0); g < groups; g++ {
 		var b [BlockSize * 2]byte
-		var dirCount, usedInodeCount, usedBlockCount uint16
+		var dirCount, usedInodeCount uint16
 
 		// Block bitmap
-		if (g+1)*blocksPerGroup <= validDataSize {
-			// This group is fully allocated.
-			for j := range b[:BlockSize] {
-				b[j] = 0xff
-			}
-			usedBlockCount = blocksPerGroup
-		} else if g*blocksPerGroup < validDataSize {
-			for j := uint32(0); j < validDataSize-g*blocksPerGroup; j++ {
-				b[j/8] |= 1 << (j % 8)
-				usedBlockCount++
+		first := g * blocksPerGroup
+		mark := func(r blockRange, used bool) {
+			for j := max(r.start, first); j < min(r.end, first+blocksPerGroup); j++ {
+				if used {
+					b[(j-first)/8] |= 1 << ((j - first) % 8)
+				} else {
+					b[(j-first)/8] &^= 1 << ((j - first) % 8)
+				}
 			}
 		}
-		if g == 0 {
+		mark(blockRange{0, validDataSize}, true)
+		for _, hole := range holes {
+			mark(hole, false)
+		}
+		if hasSuper(g) {
 			// Unused group descriptor blocks should be cleared.
-			for j := 1 + usedGdBlocks; j < 1+w.gdBlocks; j++ {
-				b[j/8] &^= 1 << (j % 8)
-				usedBlockCount--
-			}
+			mark(blockRange{first + 1 + usedGdBlocks, first + 1 + w.gdBlocks}, false)
+			mark(blockRange{first, first + 1 + usedGdBlocks}, true)
 		}
-		if g == groups-1 && diskSize%blocksPerGroup != 0 {
-			// Blocks that aren't present in the disk should be marked as
-			// allocated.
-			for j := diskSize % blocksPerGroup; j < blocksPerGroup; j++ {
-				b[j/8] |= 1 << (j % 8)
-				usedBlockCount++
-			}
+		// Blocks that aren't present in the disk should be marked as
+		// allocated.
+		mark(blockRange{diskSize, first + blocksPerGroup}, true)
+		usedBlockCount := uint32(0)
+		for _, bits := range b[:BlockSize] {
+			usedBlockCount += uint32(mathbits.OnesCount8(bits))
 		}
+
 		// Inode bitmap
 		for j := uint32(0); j < inodesPerGroup; j++ {
 			ino := format.InodeNumber(1 + g*inodesPerGroup + j)
@@ -1309,26 +1494,27 @@ func (w *Writer) Close() error {
 				dirCount++
 			}
 		}
+		w.seekBlock(bitmaps[g])
 		_, err := w.write(b[:])
 		if err != nil {
 			return err
 		}
 		gds[g] = format.GroupDescriptor{
-			BlockBitmapLow:     bitmapOffset + 2*g,
-			InodeBitmapLow:     bitmapOffset + 2*g + 1,
-			InodeTableLow:      inodeTableOffset + g*inodeTableSizePerGroup,
+			BlockBitmapLow:     bitmaps[g],
+			InodeBitmapLow:     bitmaps[g] + 1,
+			InodeTableLow:      tables[g],
 			UsedDirsCountLow:   dirCount,
 			FreeInodesCountLow: uint16(inodesPerGroup) - usedInodeCount,
-			FreeBlocksCountLow: blocksPerGroup - usedBlockCount,
+			FreeBlocksCountLow: uint16(blocksPerGroup - usedBlockCount),
 		}
 
-		totalUsedBlocks += uint32(usedBlockCount)
+		totalUsedBlocks += usedBlockCount
 		totalUsedInodes += uint32(usedInodeCount)
 	}
 
 	// Zero up to the disk size.
-	_, err = w.zero(int64(diskSize-bitmapOffset-bitmapSize) * BlockSize)
-	if err != nil {
+	w.seekBlock(validDataSize)
+	if _, err := w.zeroRaw(int64(diskSize-validDataSize) * BlockSize); err != nil {
 		return err
 	}
 
@@ -1337,8 +1523,7 @@ func (w *Writer) Close() error {
 	if w.err != nil {
 		return w.err
 	}
-	err = binary.Write(w.bw, binary.LittleEndian, gds)
-	if err != nil {
+	if err := binary.Write(w.bw, binary.LittleEndian, gds); err != nil {
 		return err
 	}
 
@@ -1364,9 +1549,9 @@ func (w *Writer) Close() error {
 		FirstInode:         inodeFirst,
 		LpfInode:           inodeLostAndFound,
 		InodeSize:          inodeSize,
-		FeatureCompat:      format.CompatSparseSuper2 | format.CompatExtAttr,
+		FeatureCompat:      format.CompatExtAttr,
 		FeatureIncompat:    format.IncompatFiletype | format.IncompatExtents | format.IncompatFlexBg,
-		FeatureRoCompat:    format.RoCompatLargeFile | format.RoCompatHugeFile | format.RoCompatExtraIsize | format.RoCompatReadonly,
+		FeatureRoCompat:    format.RoCompatSparseSuper | format.RoCompatLargeFile | format.RoCompatHugeFile | format.RoCompatExtraIsize | format.RoCompatReadonly,
 		MinExtraIsize:      extraIsize,
 		WantExtraIsize:     extraIsize,
 		LogGroupsPerFlex:   31,
@@ -1378,6 +1563,22 @@ func (w *Writer) Close() error {
 	w.seekBlock(0)
 	if _, err := w.write(blk[:]); err != nil {
 		return err
+	}
+
+	// Write the backups of the super block and the block descriptors.
+	for g := uint32(1); g < groups; g++ {
+		if !hasSuper(g) {
+			continue
+		}
+		sb.BlockGroupNr = uint16(g)
+		var backup bytes.Buffer
+		_ = binary.Write(&backup, binary.LittleEndian, sb)
+		_, _ = io.CopyN(&backup, zero, int64(BlockSize-backup.Len()))
+		_ = binary.Write(&backup, binary.LittleEndian, gds[:usedGdBlocks*groupsPerDescriptorBlock])
+		w.seekBlock(g * blocksPerGroup)
+		if _, err := w.writeRaw(backup.Bytes()); err != nil {
+			return err
+		}
 	}
 	w.seekBlock(diskSize)
 	return w.err
