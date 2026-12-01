@@ -31,6 +31,7 @@ type Writer struct {
 	initialized          bool
 	supportInlineData    bool
 	maxDiskSize          int64
+	bytesPerInode        int64
 	gdBlocks             uint32
 }
 
@@ -103,6 +104,8 @@ const (
 	inodeSize               = 256
 	maxInodesPerGroup       = BlockSize * 8 // Limited by the inode bitmap
 	inodesPerGroupIncrement = BlockSize / inodeSize
+
+	defaultBytesPerInode = 16384 // as mke2fs gives by default
 
 	defaultMaxDiskSize = 16 * memory.GiB                // 16GB
 	maxMaxDiskSize     = 16 * 1024 * 1024 * 1024 * 1024 // 16TB
@@ -1108,9 +1111,10 @@ func (w *Writer) writeInodeTable(tableSize uint32) error {
 // ReadWriteSeeker.
 func NewWriter(f io.ReadWriteSeeker, opts ...Option) *Writer {
 	w := &Writer{
-		f:           f,
-		bw:          bufio.NewWriterSize(f, 65536*8),
-		maxDiskSize: defaultMaxDiskSize,
+		f:             f,
+		bw:            bufio.NewWriterSize(f, 65536*8),
+		maxDiskSize:   defaultMaxDiskSize,
+		bytesPerInode: defaultBytesPerInode,
 	}
 	for _, opt := range opts {
 		opt(w)
@@ -1140,6 +1144,35 @@ func MaximumDiskSize(size int64) Option {
 			w.maxDiskSize = (size + BlockSize - 1) &^ (BlockSize - 1)
 		}
 	}
+}
+
+// BytesPerInode instructs the writer to give every block group at least one
+// inode for each bytesPerInode bytes of the group, as mke2fs -i does, so that a
+// file system grown afterwards has as many inodes as one made by mke2fs. If not
+// provided, or not positive, then 16384 is the default.
+func BytesPerInode(bytesPerInode int64) Option {
+	return func(w *Writer) {
+		if bytesPerInode <= 0 {
+			w.bytesPerInode = defaultBytesPerInode
+		} else {
+			w.bytesPerInode = bytesPerInode
+		}
+	}
+}
+
+// minInodesPerGroup returns the fewest inodes a block group gets for the
+// writer's bytes per inode, a whole number of inode table blocks and no more
+// than the inode bitmap can hold.
+func (w *Writer) minInodesPerGroup() uint32 {
+	inodes := (blocksPerGroup*BlockSize + w.bytesPerInode - 1) / w.bytesPerInode
+	inodes = (inodes + inodesPerGroupIncrement - 1) / inodesPerGroupIncrement * inodesPerGroupIncrement
+	if inodes < inodesPerGroupIncrement {
+		inodes = inodesPerGroupIncrement
+	}
+	if inodes > maxInodesPerGroup {
+		inodes = maxInodesPerGroup
+	}
+	return uint32(inodes)
 }
 
 func (w *Writer) init() error {
@@ -1181,9 +1214,9 @@ func groupCount(blocks uint32, inodes uint32, inodesPerGroup uint32) uint32 {
 	return (blocks + dataBlocksPerGroup - 1) / dataBlocksPerGroup
 }
 
-func bestGroupCount(blocks uint32, inodes uint32) (groups uint32, inodesPerGroup uint32) {
+func bestGroupCount(blocks uint32, inodes uint32, minInodesPerGroup uint32) (groups uint32, inodesPerGroup uint32) {
 	groups = 0xffffffff
-	for ipg := uint32(inodesPerGroupIncrement); ipg <= maxInodesPerGroup; ipg += inodesPerGroupIncrement {
+	for ipg := minInodesPerGroup; ipg <= maxInodesPerGroup; ipg += inodesPerGroupIncrement {
 		g := groupCount(blocks, inodes, ipg)
 		if g < groups {
 			groups = g
@@ -1208,7 +1241,7 @@ func (w *Writer) Close() error {
 
 	// Write the inode table
 	inodeTableOffset := w.block()
-	groups, inodesPerGroup := bestGroupCount(inodeTableOffset, uint32(len(w.inodes)))
+	groups, inodesPerGroup := bestGroupCount(inodeTableOffset, uint32(len(w.inodes)), w.minInodesPerGroup())
 	err := w.writeInodeTable(groups * inodesPerGroup * inodeSize)
 	if err != nil {
 		return err

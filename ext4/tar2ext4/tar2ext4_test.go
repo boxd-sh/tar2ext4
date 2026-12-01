@@ -238,3 +238,45 @@ func Test_MissingParentDirExpansion(t *testing.T) {
 		t.Fatalf("hash doesn't match")
 	}
 }
+
+func Test_InodesPerGroupFollowBytesPerInode(t *testing.T) {
+	for _, tc := range []struct {
+		options []Option
+		want    uint32
+	}{
+		{nil, 8192},
+		{[]Option{BytesPerInode(65536)}, 2048},
+		{[]Option{BytesPerInode(1024)}, 32768},
+	} {
+		var layer strings.Builder
+		tw := tar.NewWriter(&layer)
+		if err := tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0644, Size: 1, ModTime: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte("a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		image, err := os.Create(filepath.Join(t.TempDir(), "image.ext4"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer image.Close()
+		if err := ConvertTarToExt4(strings.NewReader(layer.String()), image, tc.options...); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := image.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		sb, err := ReadExt4SuperBlockReadSeeker(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sb.InodesPerGroup != tc.want {
+			t.Errorf("%d inodes per group, want %d", sb.InodesPerGroup, tc.want)
+		}
+	}
+}

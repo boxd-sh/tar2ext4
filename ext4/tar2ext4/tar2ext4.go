@@ -75,6 +75,15 @@ func MaximumDiskSize(size int64) Option {
 	}
 }
 
+// BytesPerInode instructs the writer to give every block group at least one
+// inode for each bytesPerInode bytes of the group, as mke2fs -i does. If not
+// provided, then 16384 is the default.
+func BytesPerInode(bytesPerInode int64) Option {
+	return func(p *params) {
+		p.ext4opts = append(p.ext4opts, compactext4.BytesPerInode(bytesPerInode))
+	}
+}
+
 const (
 	whiteoutPrefix = ".wh."
 	opaqueWhiteout = ".wh..wh..opq"
